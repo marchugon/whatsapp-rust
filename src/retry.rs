@@ -331,6 +331,37 @@ impl Client {
                 .as_ref()
                 .is_some_and(|our_lid| info.requester.is_same_user_as(our_lid));
 
+        // Quarantine members whose sessions never establish: past a small
+        // burst, each further receipt from the same (chat, requester) pair is
+        // dropped BEFORE all repair work — the group-info fetch, the rotateKey
+        // path (own sender-key deletion + whole-group cache invalidation for
+        // unknown senders) and markForgetSenderKey (a DB write + whole-group
+        // sender-key cache invalidation) all run per receipt otherwise, even
+        // when the per-chat cap later drops the resend. Placed after the
+        // message-cache lookup so receipts for already-expired messages (a
+        // cheap no-op) don't burn the pair's repair budget. The bucket refills
+        // (default 2/day) so genuine recovery still works.
+        //
+        // Own companion devices (`is_peer`) are exempt: a secondary of our own
+        // account that was offline for a while or rotated keys can legitimately
+        // need many repair cycles to rebuild its group session, and dropping
+        // those would block group decryption on that device. The storm this
+        // guards is third-party members, never our own devices.
+        if is_group_or_status
+            && !is_peer
+            && !self
+                .retry_mark_quarantine
+                .try_acquire(&info.chat, &info.requester)
+                .await
+        {
+            debug!(
+                "Quarantining retry receipt from {} in {}: repeated undeliverable SKDM (pair budget spent)",
+                info.requester.observe(),
+                info.chat.observe()
+            );
+            return Ok(());
+        }
+
         // Fetch group info (cache-first, server on miss) — used for SKDM rotation + addressing_mode.
         // Without this, a cold cache would silently default to PN semantics for LID groups.
         let cached_group_info = if info.chat.is_group() {
